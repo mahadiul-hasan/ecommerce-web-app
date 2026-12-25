@@ -4,3 +4,6 @@ out/
 .env*.local
 *.log
 next-env.d.ts
+
+# local env (never commit)
+.env
