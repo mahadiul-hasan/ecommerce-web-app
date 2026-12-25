@@ -1,38 +1,39 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Banknote, CheckCircle2, CreditCard, MapPin, Plus, Smartphone, Store as StoreIcon } from "lucide-react";
 
+import { ServiceUnavailable, SignInRequired } from "@/components/service-unavailable";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  PLACEHOLDER_ADDRESSES,
-  PLACEHOLDER_CART_ITEMS,
-  PLACEHOLDER_DELIVERY_QUOTES_MINOR,
-  PLACEHOLDER_PAYMENT_METHODS,
-  groupCartByStore,
+  checkout,
+  fetchMyAddresses,
+  fetchMyCart,
+  fetchPaymentMethods,
   type Address,
-} from "@/lib/placeholder-commerce";
+  type Cart,
+  type Order,
+  type PaymentMethod,
+} from "@/lib/api";
+import { readGuestCart } from "@/lib/guest-cart";
+import { errorMessage, isAuthError } from "@/lib/graphql";
+import { useAuth } from "@/lib/use-auth";
 import { cn, formatPriceMinor } from "@/lib/utils";
 
-// Checkout page (Phase 2). Placeholder data pending GraphQL wiring.
-// COD only for now - card / mobile banking adapters come later, so those
-// options render disabled ("coming soon").
-//
-// PRICE RULE: amounts shown are read-only server display values. Placing
-// an order will send only addressId + paymentMethod + the idempotency key;
-// the server recomputes every total from its own stored prices.
+// Checkout, wired to the gateway: myCart + myAddresses + paymentMethods,
+// then checkout(input) with addressId + paymentMethodCode + idempotencyKey
+// ONLY - no price/total/amount is ever sent; the server re-reads prices,
+// quotes delivery and computes the total (shown from its response).
+// There is no delivery-quote query in the schema, so the delivery charge
+// is honestly shown as calculated at order placement, never estimated.
 
-const PAYMENT_ICONS = {
-  cod: Banknote,
-  card: CreditCard,
-  mobile_banking: Smartphone,
-} as const;
-
-// The add-address page hands a freshly saved placeholder address back via
-// sessionStorage until the address book is wired to user-service.
-const NEW_ADDRESS_STORAGE_KEY = "placeholder-new-address";
+function paymentIcon(method: PaymentMethod) {
+  if (method.kind === "cod" || method.code.toLowerCase().includes("cod")) return Banknote;
+  if (/bkash|nagad|mobile|wallet/i.test(method.code)) return Smartphone;
+  return CreditCard;
+}
 
 function CheckoutSkeleton() {
   return (
@@ -64,104 +65,223 @@ function CheckoutSkeleton() {
 }
 
 export default function CheckoutPage() {
+  const { ready, isSignedIn } = useAuth();
   const [loading, setLoading] = useState(true);
-  const [addresses, setAddresses] = useState<Address[]>(PLACEHOLDER_ADDRESSES);
-  const [selectedAddressId, setSelectedAddressId] = useState<string>(
-    PLACEHOLDER_ADDRESSES.find((address) => address.isDefault)?.id ??
-      PLACEHOLDER_ADDRESSES[0]?.id ??
-      "",
-  );
-  const [selectedPaymentId, setSelectedPaymentId] = useState<string>("cod");
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [cart, setCart] = useState<Cart | null>(null);
+  const [addresses, setAddresses] = useState<Address[]>([]);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
+  const [selectedAddressId, setSelectedAddressId] = useState("");
+  const [selectedPaymentCode, setSelectedPaymentCode] = useState("");
   const [placingOrder, setPlacingOrder] = useState(false);
-  const [placed, setPlaced] = useState(false);
+  const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [guestItemCount, setGuestItemCount] = useState(0);
 
-  // Idempotency key: generated once per checkout attempt and kept in state,
-  // so a double-click or a retry after a network failure reuses the same
-  // key and the server can deduplicate instead of creating two orders.
-  // (Generated lazily on the client to avoid SSR/hydration mismatch; it is
-  // only displayed after the order is placed.)
+  // Idempotency key: one per checkout attempt. A double-click or a retry
+  // after a network failure reuses the same key so the server deduplicates
+  // instead of creating two orders. Changing address/payment after a
+  // failed attempt starts a new attempt with a fresh key.
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
+  const attemptFailed = useRef(false);
   const submitGuard = useRef(false);
 
-  // Simulated fetch until the GraphQL checkout query is wired (skeleton rule).
-  useEffect(() => {
-    const timer = setTimeout(() => setLoading(false), 600);
-    return () => clearTimeout(timer);
-  }, []);
-
-  // Pick up an address just added on /checkout/address/new (placeholder).
-  useEffect(() => {
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
     try {
-      const raw = sessionStorage.getItem(NEW_ADDRESS_STORAGE_KEY);
-      if (!raw) return;
-      sessionStorage.removeItem(NEW_ADDRESS_STORAGE_KEY);
-      const address = JSON.parse(raw) as Address;
-      setAddresses((current) =>
-        address.isDefault
-          ? [address, ...current.map((entry) => ({ ...entry, isDefault: false }))]
-          : [address, ...current],
+      const [cartData, addressData, methodData] = await Promise.all([
+        fetchMyCart(),
+        fetchMyAddresses(),
+        fetchPaymentMethods(),
+      ]);
+      setCart(cartData);
+      setAddresses(addressData);
+      setPaymentMethods(methodData);
+      setGuestItemCount(readGuestCart().items.length);
+      setSelectedAddressId(
+        (current) =>
+          current ||
+          addressData.find((address) => address.isDefault)?.id ||
+          addressData[0]?.id ||
+          "",
       );
-      setSelectedAddressId(address.id);
-    } catch {
-      // Malformed placeholder payload - ignore and keep the default list.
+      setSelectedPaymentCode(
+        (current) =>
+          current ||
+          methodData.find((method) => method.kind === "cod")?.code ||
+          methodData[0]?.code ||
+          "",
+      );
+    } catch (error) {
+      setLoadError(error);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
-  const groups = useMemo(() => groupCartByStore(PLACEHOLDER_CART_ITEMS), []);
-  const storeSummaries = groups.map((group) => {
-    const deliveryChargeMinor = PLACEHOLDER_DELIVERY_QUOTES_MINOR[group.storeId] ?? 0;
-    return {
-      ...group,
-      deliveryChargeMinor,
-      // Display total only - the server computes the chargeable total.
-      totalMinor: group.subtotalMinor + deliveryChargeMinor,
-    };
-  });
-  const grandTotalMinor = storeSummaries.reduce((sum, store) => sum + store.totalMinor, 0);
-  const selectedAddress = addresses.find((address) => address.id === selectedAddressId);
+  useEffect(() => {
+    if (!ready) return;
+    if (!isSignedIn) {
+      setGuestItemCount(readGuestCart().items.length);
+      setLoading(false);
+      return;
+    }
+    void load();
+  }, [ready, isSignedIn, load]);
 
-  function placeOrder() {
-    if (submitGuard.current || !selectedAddress) return;
+  const groups = useMemo(() => {
+    const map = new Map<
+      string,
+      { storeId: string; storeName: string; items: Cart["items"]; subtotalMinor: number }
+    >();
+    for (const item of cart?.items ?? []) {
+      const storeId = item.product?.store.id ?? "unknown";
+      let group = map.get(storeId);
+      if (!group) {
+        group = {
+          storeId,
+          storeName: item.product?.store.name ?? "Unknown store",
+          items: [],
+          subtotalMinor: 0,
+        };
+        map.set(storeId, group);
+      }
+      group.items.push(item);
+      group.subtotalMinor += item.lineTotalMinor;
+    }
+    return [...map.values()];
+  }, [cart]);
+
+  const selectedAddress = addresses.find((address) => address.id === selectedAddressId);
+  const selectedMethod = paymentMethods.find((method) => method.code === selectedPaymentCode);
+  const isCod = selectedMethod?.kind === "cod";
+
+  function resetAttemptIfFailed() {
+    if (attemptFailed.current) {
+      attemptFailed.current = false;
+      setIdempotencyKey(null);
+      setOrderError(null);
+    }
+  }
+
+  async function placeOrder() {
+    if (submitGuard.current || !selectedAddress || !selectedMethod) return;
     submitGuard.current = true;
-    // Reuse the existing key on retry; only mint one for a fresh attempt.
     const key = idempotencyKey ?? crypto.randomUUID();
     setIdempotencyKey(key);
     setPlacingOrder(true);
-    // Simulated place-order mutation. Real payload: { addressId,
-    // paymentMethod: "cod", idempotencyKey } - no client-supplied amounts.
-    setTimeout(() => {
+    setOrderError(null);
+    try {
+      const order = await checkout({
+        addressId: selectedAddress.id,
+        paymentMethodCode: selectedMethod.code,
+        idempotencyKey: key,
+      });
+      attemptFailed.current = false;
+      setPlacedOrder(order);
+    } catch (error) {
+      attemptFailed.current = true;
+      setOrderError(
+        `${errorMessage(error)} Your cart is unchanged - retrying will reuse the same checkout reference so no duplicate order is created.`,
+      );
+    } finally {
       setPlacingOrder(false);
-      setPlaced(true);
-    }, 900);
+      submitGuard.current = false;
+    }
   }
 
-  if (loading) return <CheckoutSkeleton />;
+  if (!ready || loading) return <CheckoutSkeleton />;
 
-  if (placed) {
+  if (!isSignedIn) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-6 px-4 py-6">
+        <h1 className="text-2xl font-bold">Checkout</h1>
+        <SignInRequired
+          next="/checkout"
+          message={
+            guestItemCount > 0
+              ? `Sign in to complete checkout. Your ${guestItemCount} guest ${guestItemCount === 1 ? "item" : "items"} will be merged into your account cart automatically.`
+              : "Sign in to complete checkout with your saved addresses and Cash on Delivery."
+          }
+        />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-6 px-4 py-6">
+        <h1 className="text-2xl font-bold">Checkout</h1>
+        {isAuthError(loadError) ? (
+          <SignInRequired next="/checkout" message="Your session has expired. Please sign in again to continue checkout." />
+        ) : (
+          <ServiceUnavailable error={loadError} onRetry={load} />
+        )}
+      </div>
+    );
+  }
+
+  if (placedOrder) {
     return (
       <div className="mx-auto max-w-2xl space-y-4 px-4 py-10 text-center">
         <CheckCircle2 className="mx-auto size-14 text-emerald-600" aria-hidden />
         <h1 className="text-2xl font-bold">Order placed successfully</h1>
         <p className="text-sm text-muted-foreground">
-          Thank you! Please keep{" "}
-          <span className="font-semibold text-foreground">
-            {formatPriceMinor(grandTotalMinor)}
-          </span>{" "}
-          ready in cash - you will pay when your order is delivered
-          {selectedAddress ? ` to ${selectedAddress.area}, ${selectedAddress.district}` : ""}.
+          Order <span className="font-semibold text-foreground">{placedOrder.id}</span>
+          {placedOrder.store ? ` from ${placedOrder.store.name}` : ""}.{" "}
+          {placedOrder.paymentMethodCode.toLowerCase().includes("cod") ||
+          placedOrder.paymentStatus === "pending_collection" ? (
+            <>
+              Please keep{" "}
+              <span className="font-semibold text-foreground">
+                {formatPriceMinor(placedOrder.totalMinor, placedOrder.currency)}
+              </span>{" "}
+              ready in cash - you will pay when your order is delivered
+              {selectedAddress
+                ? ` to ${selectedAddress.city}, ${selectedAddress.district}`
+                : ""}
+              .
+            </>
+          ) : (
+            <>
+              Total{" "}
+              <span className="font-semibold text-foreground">
+                {formatPriceMinor(placedOrder.totalMinor, placedOrder.currency)}
+              </span>{" "}
+              (including delivery{" "}
+              {formatPriceMinor(placedOrder.shippingChargeMinor, placedOrder.currency)}),
+              calculated by the server.
+            </>
+          )}
         </p>
-        {idempotencyKey ? (
-          <p className="text-xs text-muted-foreground">
-            Checkout reference:{" "}
-            <span className="font-mono">{idempotencyKey.slice(0, 8)}…</span>
-          </p>
-        ) : null}
         <div className="flex flex-col justify-center gap-2 pt-2 sm:flex-row">
           <Button asChild>
-            <Link href="/orders">View my orders</Link>
+            <Link href={`/orders/${encodeURIComponent(placedOrder.id)}`}>View order</Link>
           </Button>
           <Button asChild variant="outline">
-            <Link href="/">Continue shopping</Link>
+            <Link href="/orders">View my orders</Link>
+          </Button>
+          <Button asChild variant="ghost">
+            <Link href="/products">Continue shopping</Link>
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!cart || cart.items.length === 0) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-6 px-4 py-6">
+        <h1 className="text-2xl font-bold">Checkout</h1>
+        <div className="flex flex-col items-center gap-3 rounded-lg border bg-card px-4 py-16 text-center shadow-sm">
+          <StoreIcon className="size-12 text-muted-foreground" aria-hidden />
+          <h2 className="text-lg font-semibold">Your cart is empty</h2>
+          <p className="max-w-sm text-sm text-muted-foreground">
+            Add products to your cart before checking out.
+          </p>
+          <Button asChild>
+            <Link href="/products">Browse products</Link>
           </Button>
         </div>
       </div>
@@ -179,43 +299,55 @@ export default function CheckoutPage() {
             <h2 id="address-heading" className="flex items-center gap-2 font-semibold">
               <MapPin className="size-5 text-secondary" aria-hidden /> Delivery Address
             </h2>
-            <div role="radiogroup" aria-label="Delivery address" className="mt-3 space-y-3">
-              {addresses.map((address) => {
-                const selected = address.id === selectedAddressId;
-                return (
-                  <button
-                    key={address.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    onClick={() => setSelectedAddressId(address.id)}
-                    className={cn(
-                      "block min-h-11 w-full cursor-pointer rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                      selected
-                        ? "border-primary bg-accent/60"
-                        : "hover:border-primary/50 hover:bg-muted/60",
-                    )}
-                  >
-                    <span className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-                      {address.fullName}
-                      <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
-                        {address.label}
-                      </span>
-                      {address.isDefault ? (
-                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                          Default
+            {addresses.length === 0 ? (
+              <p className="mt-3 text-sm text-muted-foreground">
+                You have no saved addresses yet. Add one to place your order.
+              </p>
+            ) : (
+              <div role="radiogroup" aria-label="Delivery address" className="mt-3 space-y-3">
+                {addresses.map((address) => {
+                  const selected = address.id === selectedAddressId;
+                  return (
+                    <button
+                      key={address.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={placingOrder}
+                      onClick={() => {
+                        resetAttemptIfFailed();
+                        setSelectedAddressId(address.id);
+                      }}
+                      className={cn(
+                        "block min-h-11 w-full cursor-pointer rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
+                        selected
+                          ? "border-primary bg-accent/60"
+                          : "hover:border-primary/50 hover:bg-muted/60",
+                      )}
+                    >
+                      <span className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                        {address.recipientName}
+                        <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
+                          {address.label}
                         </span>
-                      ) : null}
-                      <span className="font-normal text-muted-foreground">{address.phone}</span>
-                    </span>
-                    <span className="mt-1 block text-sm text-muted-foreground">
-                      {address.addressLine}, {address.area}, {address.district}
-                      {address.postalCode ? ` - ${address.postalCode}` : ""}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                        {address.isDefault ? (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                            Default
+                          </span>
+                        ) : null}
+                        <span className="font-normal text-muted-foreground">{address.phone}</span>
+                      </span>
+                      <span className="mt-1 block text-sm text-muted-foreground">
+                        {address.line1}
+                        {address.line2 ? `, ${address.line2}` : ""}, {address.city},{" "}
+                        {address.district}
+                        {address.postalCode ? ` - ${address.postalCode}` : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {/* Create forms live on their own page (UI rule), never a modal. */}
             <Button asChild variant="outline" className="mt-3">
               <Link href="/checkout/address/new">
@@ -224,106 +356,147 @@ export default function CheckoutPage() {
             </Button>
           </section>
 
-          {/* Payment method: COD only for now */}
+          {/* Payment methods from the server (COD now; others when enabled) */}
           <section aria-labelledby="payment-heading" className="rounded-lg border bg-card p-4 shadow-sm">
             <h2 id="payment-heading" className="font-semibold">
               Payment Method
             </h2>
-            <div role="radiogroup" aria-label="Payment method" className="mt-3 space-y-3">
-              {PLACEHOLDER_PAYMENT_METHODS.map((method) => {
-                const Icon = PAYMENT_ICONS[method.id];
-                const selected = method.id === selectedPaymentId;
-                return (
-                  <button
-                    key={method.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    disabled={!method.available}
-                    onClick={() => setSelectedPaymentId(method.id)}
-                    className={cn(
-                      "flex min-h-11 w-full items-center gap-3 rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                      selected && method.available
-                        ? "cursor-pointer border-primary bg-accent/60"
-                        : "cursor-pointer hover:border-primary/50 hover:bg-muted/60",
-                      !method.available && "cursor-not-allowed opacity-50 hover:border-border hover:bg-transparent",
-                    )}
-                  >
-                    <Icon className="size-6 shrink-0 text-secondary" aria-hidden />
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-semibold">{method.label}</span>
-                      <span className="block text-xs text-muted-foreground">{method.description}</span>
-                    </span>
-                    {!method.available ? (
-                      <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                        Coming soon
+            {paymentMethods.length === 0 ? (
+              <p role="alert" className="mt-3 text-sm text-destructive">
+                No payment methods are currently available. Please try again later.
+              </p>
+            ) : (
+              <div role="radiogroup" aria-label="Payment method" className="mt-3 space-y-3">
+                {paymentMethods.map((method) => {
+                  const Icon = paymentIcon(method);
+                  const selected = method.code === selectedPaymentCode;
+                  return (
+                    <button
+                      key={method.code}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={placingOrder}
+                      onClick={() => {
+                        resetAttemptIfFailed();
+                        setSelectedPaymentCode(method.code);
+                      }}
+                      className={cn(
+                        "flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
+                        selected
+                          ? "border-primary bg-accent/60"
+                          : "hover:border-primary/50 hover:bg-muted/60",
+                      )}
+                    >
+                      <Icon className="size-6 shrink-0 text-secondary" aria-hidden />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold">{method.displayName}</span>
+                        <span className="block text-xs text-muted-foreground">
+                          {method.kind === "cod"
+                            ? "Pay in cash when your order arrives."
+                            : "Pay online securely."}
+                        </span>
                       </span>
-                    ) : selected ? (
-                      <CheckCircle2 className="size-5 shrink-0 text-primary" aria-hidden />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+                      {selected ? (
+                        <CheckCircle2 className="size-5 shrink-0 text-primary" aria-hidden />
+                      ) : null}
+                    </button>
+                  );
+                })}
+                {/* Honest roadmap placeholders, clearly disabled - not server data. */}
+                {!paymentMethods.some((method) => method.kind !== "cod") ? (
+                  <>
+                    {[
+                      { label: "Debit / Credit Card", icon: CreditCard },
+                      { label: "Mobile Banking (bKash / Nagad)", icon: Smartphone },
+                    ].map(({ label, icon: Icon }) => (
+                      <div
+                        key={label}
+                        aria-disabled="true"
+                        className="flex min-h-11 w-full cursor-not-allowed items-center gap-3 rounded-md border p-3 text-left opacity-50"
+                      >
+                        <Icon className="size-6 shrink-0 text-secondary" aria-hidden />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-sm font-semibold">{label}</span>
+                          <span className="block text-xs text-muted-foreground">Coming soon.</span>
+                        </span>
+                        <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          Coming soon
+                        </span>
+                      </div>
+                    ))}
+                  </>
+                ) : null}
+              </div>
+            )}
           </section>
         </div>
 
-        {/* Per-store order summary */}
+        {/* Per-store order summary (server amounts only) */}
         <section aria-labelledby="summary-heading" className="rounded-lg border bg-card p-4 shadow-sm">
           <h2 id="summary-heading" className="font-semibold">
             Order Summary
           </h2>
           <div className="mt-3 space-y-4">
-            {storeSummaries.map((store) => (
-              <div key={store.storeId} className="space-y-1.5">
+            {groups.map((group) => (
+              <div key={group.storeId} className="space-y-1.5">
                 <h3 className="flex items-center gap-1.5 text-sm font-semibold">
                   <StoreIcon className="size-4 text-secondary" aria-hidden />
-                  {store.storeName}
+                  {group.storeName}
                 </h3>
-                {store.items.map((item) => (
+                {group.items.map((item) => (
                   <p key={item.id} className="flex items-start justify-between gap-3 text-sm">
                     <span className="min-w-0 text-muted-foreground">
-                      <span className="line-clamp-1">{item.productTitle}</span>
-                      <span className="text-xs">
-                        {item.variantLabel ? `${item.variantLabel} · ` : ""}Qty {item.quantity}
+                      <span className="line-clamp-1">
+                        {item.product?.title ?? "Product unavailable"}
                       </span>
+                      <span className="text-xs">Qty {item.quantity}</span>
                     </span>
                     <span className="shrink-0">
-                      {formatPriceMinor(item.unitPriceMinor * item.quantity)}
+                      {formatPriceMinor(item.lineTotalMinor, item.currency)}
                     </span>
                   </p>
                 ))}
-                <p className="flex items-center justify-between text-sm text-muted-foreground">
-                  <span>Items subtotal</span>
-                  <span>{formatPriceMinor(store.subtotalMinor)}</span>
-                </p>
-                <p className="flex items-center justify-between text-sm text-muted-foreground">
-                  <span>Delivery charge</span>
-                  <span>{formatPriceMinor(store.deliveryChargeMinor)}</span>
-                </p>
                 <p className="flex items-center justify-between border-t pt-1.5 text-sm font-semibold">
-                  <span>{store.storeName} total</span>
-                  <span>{formatPriceMinor(store.totalMinor)}</span>
+                  <span>{group.storeName} subtotal</span>
+                  <span>{formatPriceMinor(group.subtotalMinor, cart.currency)}</span>
                 </p>
               </div>
             ))}
           </div>
-          <p className="mt-4 flex items-center justify-between border-t pt-3 text-base font-bold">
-            <span>Total to pay on delivery</span>
-            <span className="text-primary">{formatPriceMinor(grandTotalMinor)}</span>
+          <p className="mt-4 flex items-center justify-between border-t pt-3 text-sm">
+            <span className="text-muted-foreground">Items subtotal</span>
+            <span className="font-semibold">
+              {formatPriceMinor(cart.subtotalMinor, cart.currency)}
+            </span>
           </p>
+          <p className="mt-1 flex items-center justify-between text-sm text-muted-foreground">
+            <span>Delivery charge</span>
+            <span>Calculated by the server</span>
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            The final {isCod ? "cash-on-delivery amount" : "total"}, including the
+            delivery charge, is calculated by the server when you place the order
+            and shown on the confirmation screen. Prices are never taken from
+            your browser.
+          </p>
+          {orderError ? (
+            <p role="alert" className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-destructive">
+              {orderError}
+            </p>
+          ) : null}
           <Button
             size="lg"
             className="mt-4 w-full"
             loading={placingOrder}
-            disabled={!selectedAddress}
-            onClick={placeOrder}
+            disabled={!selectedAddress || !selectedMethod}
+            onClick={() => void placeOrder()}
           >
             {placingOrder ? "Placing order…" : "Place order"}
           </Button>
           {!selectedAddress ? (
             <p className="mt-2 text-center text-xs text-destructive">
-              Please select a delivery address first.
+              Please add and select a delivery address first.
             </p>
           ) : null}
           <Button asChild variant="ghost" className="mt-1 w-full">

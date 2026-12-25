@@ -1,30 +1,36 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { Suspense, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 
+import { SignInRequired } from "@/components/service-unavailable";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import type { Address } from "@/lib/placeholder-commerce";
+import { addAddress } from "@/lib/api";
+import { errorMessage, isAuthError } from "@/lib/graphql";
+import { safeNextPath, useAuth } from "@/lib/use-auth";
 import { cn } from "@/lib/utils";
 
-// Add-address page (Phase 2). Create/edit forms live on their own page
-// (UI rule) - never an inline modal on the checkout page. Placeholder
-// save: the address is handed back to checkout via sessionStorage until
-// the address book is wired to user-service through the gateway.
+// Add-address page. Create/edit forms live on their own page (UI rule) -
+// never an inline modal. Saves via the gateway addAddress mutation
+// (AddressInput: label, recipientName, phone, line1, line2, city,
+// district, postalCode, isDefault), then returns to checkout (or
+// ?returnTo=/account when adding from the account page).
 
 const ADDRESS_LABELS = ["Home", "Office", "Other"] as const;
 
 interface FormState {
   label: string;
-  fullName: string;
+  recipientName: string;
   phone: string;
-  addressLine: string;
-  area: string;
+  line1: string;
+  line2: string;
+  city: string;
   district: string;
   postalCode: string;
   isDefault: boolean;
@@ -32,10 +38,11 @@ interface FormState {
 
 const INITIAL_STATE: FormState = {
   label: "Home",
-  fullName: "",
+  recipientName: "",
   phone: "",
-  addressLine: "",
-  area: "",
+  line1: "",
+  line2: "",
+  city: "",
   district: "",
   postalCode: "",
   isDefault: false,
@@ -43,12 +50,12 @@ const INITIAL_STATE: FormState = {
 
 function validate(form: FormState): Partial<Record<keyof FormState, string>> {
   const errors: Partial<Record<keyof FormState, string>> = {};
-  if (!form.fullName.trim()) errors.fullName = "Full name is required.";
+  if (!form.recipientName.trim()) errors.recipientName = "Full name is required.";
   if (!/^01[3-9]\d{8}$/.test(form.phone.replace(/[\s-]/g, ""))) {
     errors.phone = "Enter a valid mobile number (e.g. 01700000000).";
   }
-  if (!form.addressLine.trim()) errors.addressLine = "Address is required.";
-  if (!form.area.trim()) errors.area = "Area is required.";
+  if (!form.line1.trim()) errors.line1 = "Address is required.";
+  if (!form.city.trim()) errors.city = "City / area is required.";
   if (!form.district.trim()) errors.district = "District is required.";
   if (form.postalCode.trim() && !/^\d{4}$/.test(form.postalCode.trim())) {
     errors.postalCode = "Postal code must be 4 digits.";
@@ -56,10 +63,15 @@ function validate(form: FormState): Partial<Record<keyof FormState, string>> {
   return errors;
 }
 
-export default function NewAddressPage() {
+function NewAddressForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const { ready, isSignedIn } = useAuth();
+  const returnTo = safeNextPath(searchParams.get("returnTo"), "/checkout");
   const [form, setForm] = useState<FormState>(INITIAL_STATE);
   const [errors, setErrors] = useState<Partial<Record<keyof FormState, string>>>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [saving, setSaving] = useState(false);
 
   function update<K extends keyof FormState>(field: K, value: FormState[K]) {
@@ -67,33 +79,34 @@ export default function NewAddressPage() {
     setErrors((current) => ({ ...current, [field]: undefined }));
   }
 
-  function handleSubmit(event: FormEvent) {
+  async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (saving) return;
     const validationErrors = validate(form);
     setErrors(validationErrors);
     if (Object.keys(validationErrors).length > 0) return;
 
     setSaving(true);
-    // Simulated save (spinner + disabled while pending).
-    setTimeout(() => {
-      const address: Address = {
-        id: `addr-${crypto.randomUUID().slice(0, 8)}`,
+    setFormError(null);
+    try {
+      await addAddress({
         label: form.label,
-        fullName: form.fullName.trim(),
+        recipientName: form.recipientName.trim(),
         phone: form.phone.trim(),
-        addressLine: form.addressLine.trim(),
-        area: form.area.trim(),
+        line1: form.line1.trim(),
+        line2: form.line2.trim() || null,
+        city: form.city.trim(),
         district: form.district.trim(),
         postalCode: form.postalCode.trim() || null,
         isDefault: form.isDefault,
-      };
-      try {
-        sessionStorage.setItem("placeholder-new-address", JSON.stringify(address));
-      } catch {
-        // Storage unavailable - checkout falls back to the saved list.
-      }
-      router.push("/checkout");
-    }, 700);
+      });
+      router.push(returnTo);
+      router.refresh();
+    } catch (error) {
+      if (isAuthError(error)) setSessionExpired(true);
+      setFormError(errorMessage(error));
+      setSaving(false);
+    }
   }
 
   const fieldError = (field: keyof FormState) =>
@@ -103,12 +116,33 @@ export default function NewAddressPage() {
       </p>
     ) : null;
 
+  if (!ready) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-6 px-4 py-6" aria-busy="true" aria-label="Loading">
+        <Skeleton className="h-8 w-56" />
+        <Skeleton className="h-96 w-full" />
+      </div>
+    );
+  }
+
+  if (!isSignedIn || sessionExpired) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-6 px-4 py-6">
+        <h1 className="text-2xl font-bold">Add New Address</h1>
+        <SignInRequired
+          next={`/checkout/address/new?returnTo=${encodeURIComponent(returnTo)}`}
+          message="Sign in to save a delivery address to your account."
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-2xl space-y-6 px-4 py-6">
       <div>
         <Button asChild variant="ghost" size="sm" className="-ml-3">
-          <Link href="/checkout">
-            <ArrowLeft aria-hidden /> Back to checkout
+          <Link href={returnTo}>
+            <ArrowLeft aria-hidden /> Back
           </Link>
         </Button>
         <h1 className="mt-1 text-2xl font-bold">Add New Address</h1>
@@ -128,6 +162,7 @@ export default function NewAddressPage() {
                 type="button"
                 variant={form.label === label ? "default" : "outline"}
                 aria-pressed={form.label === label}
+                disabled={saving}
                 onClick={() => update("label", label)}
               >
                 {label}
@@ -138,17 +173,17 @@ export default function NewAddressPage() {
 
         <div className="grid gap-5 sm:grid-cols-2">
           <div className="space-y-2">
-            <Label htmlFor="fullName">Full name</Label>
+            <Label htmlFor="recipientName">Full name</Label>
             <Input
-              id="fullName"
+              id="recipientName"
               autoComplete="name"
               placeholder="Your full name"
-              value={form.fullName}
-              onChange={(event) => update("fullName", event.target.value)}
-              aria-invalid={Boolean(errors.fullName)}
+              value={form.recipientName}
+              onChange={(event) => update("recipientName", event.target.value)}
+              aria-invalid={Boolean(errors.recipientName)}
               disabled={saving}
             />
-            {fieldError("fullName")}
+            {fieldError("recipientName")}
           </div>
           <div className="space-y-2">
             <Label htmlFor="phone">Mobile number</Label>
@@ -168,31 +203,44 @@ export default function NewAddressPage() {
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="addressLine">Address</Label>
+          <Label htmlFor="line1">Address</Label>
           <Input
-            id="addressLine"
-            autoComplete="street-address"
+            id="line1"
+            autoComplete="address-line1"
             placeholder="House, road, block"
-            value={form.addressLine}
-            onChange={(event) => update("addressLine", event.target.value)}
-            aria-invalid={Boolean(errors.addressLine)}
+            value={form.line1}
+            onChange={(event) => update("line1", event.target.value)}
+            aria-invalid={Boolean(errors.line1)}
             disabled={saving}
           />
-          {fieldError("addressLine")}
+          {fieldError("line1")}
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="line2">Area / landmark (optional)</Label>
+          <Input
+            id="line2"
+            autoComplete="address-line2"
+            placeholder="e.g. Near Dhanmondi Lake"
+            value={form.line2}
+            onChange={(event) => update("line2", event.target.value)}
+            disabled={saving}
+          />
         </div>
 
         <div className="grid gap-5 sm:grid-cols-3">
           <div className="space-y-2">
-            <Label htmlFor="area">Area</Label>
+            <Label htmlFor="city">City / area</Label>
             <Input
-              id="area"
-              placeholder="e.g. Dhanmondi"
-              value={form.area}
-              onChange={(event) => update("area", event.target.value)}
-              aria-invalid={Boolean(errors.area)}
+              id="city"
+              autoComplete="address-level2"
+              placeholder="e.g. Dhanmondi, Dhaka"
+              value={form.city}
+              onChange={(event) => update("city", event.target.value)}
+              aria-invalid={Boolean(errors.city)}
               disabled={saving}
             />
-            {fieldError("area")}
+            {fieldError("city")}
           </div>
           <div className="space-y-2">
             <Label htmlFor="district">District</Label>
@@ -235,9 +283,15 @@ export default function NewAddressPage() {
           />
         </div>
 
+        {formError ? (
+          <p role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-destructive">
+            {formError}
+          </p>
+        ) : null}
+
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Button asChild variant="outline">
-            <Link href="/checkout">Cancel</Link>
+            <Link href={returnTo}>Cancel</Link>
           </Button>
           <Button type="submit" loading={saving}>
             {saving ? "Saving…" : "Save address"}
@@ -245,5 +299,20 @@ export default function NewAddressPage() {
         </div>
       </form>
     </div>
+  );
+}
+
+export default function NewAddressPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="mx-auto max-w-2xl space-y-6 px-4 py-6" aria-busy="true" aria-label="Loading">
+          <Skeleton className="h-8 w-56" />
+          <Skeleton className="h-96 w-full" />
+        </div>
+      }
+    >
+      <NewAddressForm />
+    </Suspense>
   );
 }

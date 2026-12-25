@@ -1,9 +1,10 @@
-import { ORDER_STATUS_LABELS, type OrderStatus } from "@/lib/placeholder-commerce";
+import { ORDER_STATUS_LABELS } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-// Status badge colours, extending the dashboard's pending/shipped/delivered
-// palette to the full Phase 2 order lifecycle.
-const STATUS_STYLES: Record<OrderStatus, string> = {
+// Status badge colours for the order lifecycle. Unknown statuses from the
+// server still render (label falls back to the raw value) instead of
+// crashing the list.
+const STATUS_STYLES: Record<string, string> = {
   pending: "bg-amber-100 text-amber-800",
   confirmed: "bg-blue-100 text-blue-800",
   packed: "bg-violet-100 text-violet-800",
@@ -13,15 +14,15 @@ const STATUS_STYLES: Record<OrderStatus, string> = {
   returned: "bg-orange-100 text-orange-800",
 };
 
-export function OrderStatusBadge({ status }: { status: OrderStatus }) {
+export function OrderStatusBadge({ status }: { status: string }) {
   return (
     <span
       className={cn(
         "inline-flex min-h-6 shrink-0 items-center rounded-full px-2 text-xs font-medium",
-        STATUS_STYLES[status],
+        STATUS_STYLES[status] ?? "bg-muted text-muted-foreground",
       )}
     >
-      {ORDER_STATUS_LABELS[status]}
+      {ORDER_STATUS_LABELS[status] ?? status}
     </span>
   );
 }

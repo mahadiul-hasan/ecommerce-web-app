@@ -5,14 +5,15 @@ import { usePathname } from "next/navigation";
 import { Grid2x2, Home, Package, ShoppingCart, User } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { useCartCount } from "@/lib/use-cart-count";
 
 // Mobile bottom navigation: visible only below the md breakpoint.
 // Each item is a 56px-tall tap target (above the 44px minimum).
 // Cart/Orders point at the Phase 2 pages; the active route is highlighted.
-// TODO(phase-2): live cart badge count once the cart query is wired.
+// Cart badge is live: guest cart locally, account cart via myCart.
 const ITEMS = [
   { href: "/", label: "Home", icon: Home },
-  { href: "/categories", label: "Category", icon: Grid2x2 },
+  { href: "/products", label: "Category", icon: Grid2x2 },
   { href: "/cart", label: "Cart", icon: ShoppingCart },
   { href: "/orders", label: "Orders", icon: Package },
   { href: "/account", label: "Account", icon: User },
@@ -27,6 +28,7 @@ function isActive(pathname: string, href: string): boolean {
 
 export function MobileBottomNav() {
   const pathname = usePathname() ?? "/";
+  const cartCount = useCartCount();
   return (
     <nav
       aria-label="Primary"
@@ -45,7 +47,14 @@ export function MobileBottomNav() {
                   active ? "text-primary" : "text-muted-foreground hover:text-primary",
                 )}
               >
-                <Icon className="size-5" aria-hidden />
+                <span className="relative">
+                  <Icon className="size-5" aria-hidden />
+                  {href === "/cart" && cartCount > 0 ? (
+                    <span className="absolute -right-3 -top-2 flex min-h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-foreground">
+                      {cartCount > 99 ? "99+" : cartCount}
+                    </span>
+                  ) : null}
+                </span>
                 {label}
               </Link>
             </li>
